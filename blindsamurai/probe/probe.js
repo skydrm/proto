@@ -42,7 +42,7 @@
 
   const R = {
     keys: {}, ptr: { down: 0, move: 0, up: 0, cancel: 0, type: '-', last: '-' }, focus: [], clicks: 0,
-    audioErr: '', lr: { L: 0, R: 0, C: 0, step: 'not loaded' },
+    audioErr: '', out: null, lr: { L: 0, R: 0, C: 0, step: 'not loaded' },
     timing: {}, formats: null, screen: { fps: 0, maxMs: 0, mode: 0, filter: 'filter' in cx ? 'yes' : 'no' }, dev: {}, speed: {},
   };
   const log = [];
@@ -64,9 +64,9 @@
   // ── 쪽 ──
   const PAGES = [
     { id: 'KEYS', help: 'Try every band gesture: tap, pinch, swipe ← → ↑ ↓, hold. (↑ ↓ also turn the page.)<br>밴드 손짓을 하나씩 해 보세요.', tiles: true, dyn: dynKeys, act: {} },
-    { id: 'L/R', help: '← left only · → right only · Enter centre. 3 ticks, then a footstep.<br>Tell me what you hear. 들린 쪽을 말해 주세요.', dyn: dynLR,
-      act: { ArrowLeft: () => playLR(-1, 'L'), ArrowRight: () => playLR(1, 'R'), Enter: () => playLR(0, 'C') } },
-    { id: 'TIME', help: '← sound beats · → screen flashes. 3 count-in, then cut on each of 8 beats (any gesture).<br>박자마다 베기 손짓.', dyn: dynTime,
+    { id: 'L/R', help: '← left only · → right only (panner). Enter: LEFT then RIGHT (channel split, side shown on screen).<br>들린 쪽은 ASK 쪽에서 답해 주세요.', dyn: dynLR,
+      act: { ArrowLeft: () => playLR(-1, 'L'), ArrowRight: () => playLR(1, 'R'), Enter: playSplit } },
+    { id: 'TIME', help: '← sound beats · → screen flashes. 3 count-in, then cut on each of 8 beats.<br>소리 박자는 ← → 손짓으로도 한 번 해 주세요.', dyn: dynTime,
       act: { ArrowLeft: () => startRun('audio'), ArrowRight: () => startRun('visual') } },
     { id: 'FMT', help: 'Enter: decode + play 7 formats in order (cut sound). ←: play again.', dyn: dynFmt, act: { Enter: runFormats, ArrowLeft: playFormats } },
     { id: 'SCRN', help: 'Enter: next picture (grey steps / paper / inverted / moving bar).', dyn: dynScreen,
@@ -149,6 +149,11 @@
     ac = new AudioContext();
     ac.onstatechange = () => { note('audio ' + ac.state); render(); };
     if (ac.state === 'suspended') ac.resume();
+    // 소리 출력 채널 수(12-09 추가): 안경에서 좌우가 같게 들린다는 답이 있어, 출력이 1채널인지 사람 귀와 따로 잰다
+    const dst = ac.destination;
+    R.out = { max: dst.maxChannelCount, ch: dst.channelCount, mode: dst.channelCountMode, interp: dst.channelInterpretation };
+    rec('result', Object.assign({ test: 'audioOut' }, R.out));
+    note('out channels max ' + dst.maxChannelCount + ' / now ' + dst.channelCount);
     R.lr.step = 'loading';
     loadBuf('snd/step.wav').then(b => { stepBuf = b; R.lr.step = 'ok'; render(); },
       err => { R.lr.step = '✗ ' + (err.name || err); note('step.wav ' + R.lr.step, true); render(); });
@@ -163,13 +168,16 @@
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return ac.decodeAudioData(await r.arrayBuffer());
   }
-  function tick(at, pan, g, freq) {
+  function noiseBuf() {
     if (!noise) {
       noise = ac.createBuffer(1, Math.round(ac.sampleRate * 0.05), ac.sampleRate);
       const d = noise.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
     }
-    const s = ac.createBufferSource(); s.buffer = noise;
+    return noise;
+  }
+  function tick(at, pan, g, freq) {
+    const s = ac.createBufferSource(); s.buffer = noiseBuf();
     const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = 1.2;
     const v = ac.createGain(); v.gain.value = g;
     const p = ac.createStereoPanner(); p.pan.value = pan;
@@ -182,6 +190,29 @@
     const p = ac.createStereoPanner(); p.pan.value = pan;
     s.connect(v).connect(p).connect(ac.destination);
     s.start(at);
+  }
+  // 패너를 거치지 않고 채널을 직접 고른다(ch 0 = 왼쪽, 1 = 오른쪽). 패너가 좌우를 못 내는지, 출력이 좌우를 못 내는지 가른다
+  function toChannel(node, ch) { const m = ac.createChannelMerger(2); node.connect(m, 0, ch); m.connect(ac.destination); }
+  function tickCh(at, ch, g, freq) {
+    const s = ac.createBufferSource(); s.buffer = noiseBuf();
+    const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = 1.2;
+    const v = ac.createGain(); v.gain.value = g;
+    s.connect(f).connect(v); toChannel(v, ch);
+    s.start(at);
+  }
+  function stepCh(at, ch, g) { const s = ac.createBufferSource(); s.buffer = stepBuf; const v = ac.createGain(); v.gain.value = g; s.connect(v); toChannel(v, ch); s.start(at); }
+  let lrShow = []; // 채널 나눔 시험 동안 화면에 지금 어느 쪽인지 띄운다 {from, to, label}
+  function playSplit() {
+    if (!ac) return;
+    R.lr.split = (R.lr.split || 0) + 1;
+    rec('act', { test: 'lr', side: 'split L→R', step: R.lr.step });
+    const t = ac.currentTime + 0.1, now = performance.now() + 100;
+    lrShow = [];
+    [[0, 0, '◀ LEFT'], [1, 1.6, 'RIGHT ▶']].forEach(([ch, dt, label]) => {
+      for (let i = 0; i < 3; i++) tickCh(t + dt + i * 0.12, ch, 1.4, 2500);
+      if (stepBuf) stepCh(t + dt + 0.6, ch, 1.6);
+      lrShow.push({ from: now + dt * 1000, to: now + dt * 1000 + 1200, label });
+    });
   }
   function playLR(pan, tag) {
     if (!ac) return; // AudioContext 가 없으면 unlock() 이 이미 화면에 알렸다
@@ -380,6 +411,10 @@
       return;
     }
     if (page === 4) drawScreenTest(now);
+    if (page === 1) for (const s of lrShow) if (now >= s.from && now < s.to) {
+      cx.fillStyle = '#fff'; cx.font = 'bold 64px system-ui, sans-serif'; cx.textAlign = s.label[0] === '◀' ? 'left' : 'right';
+      cx.fillText(s.label, s.label[0] === '◀' ? 20 : 580, 470);
+    }
   }
   function drawScreenTest(now) {
     const m = R.screen.mode;
@@ -403,6 +438,7 @@
     { id: 'lr_left', q: 'L/R page, ← : the sound came from…', opts: ['left only', 'both, louder left', 'both equal', 'right', 'nothing'] },
     { id: 'lr_right', q: 'L/R page, → : the sound came from…', opts: ['right only', 'both, louder right', 'both equal', 'left', 'nothing'] },
     { id: 'lr_step', q: 'L/R page: the footstep after the ticks was…', opts: ['clear', 'faint', 'not heard'] },
+    { id: 'lr_split', q: 'L/R page, Enter (LEFT then RIGHT): did the sound move sides?', opts: ['yes, clearly', 'a little', 'no, same both sides', 'did not try'] },
     { id: 'time_follow', q: 'TIME page: could you cut on the beats?', opts: ['easy', 'hard', 'did not try'] },
     { id: 'fmt_count', q: 'FMT page: how many cut sounds did you hear?', opts: ['0', '1', '2', '3', '4', '5', '6', '7'] },
     { id: 'grey', q: 'SCRN grey steps: the darkest step you can see', opts: ['10%', '20%', '30%', '40%', '50% or brighter', 'none'] },
@@ -422,7 +458,7 @@
     if (A.qi === 0) snap('all answered');
   }
   function snap(reason) {
-    rec('snap', { reason, page: PAGES[page].id, keys: R.keys, ptr: R.ptr, focus: R.focus.length, clicks: R.clicks, audio: audioInfo(), lr: R.lr,
+    rec('snap', { reason, page: PAGES[page].id, keys: R.keys, ptr: R.ptr, focus: R.focus.length, clicks: R.clicks, audio: audioInfo(), out: R.out, lr: R.lr,
       timing: R.timing, formats: fmtList(), screen: { fps: Math.round(R.screen.fps * 10) / 10, maxMs: Math.round(R.screen.maxMs), filter: R.screen.filter },
       dev: R.dev, speed: R.speed, answers: A.answers });
   }
@@ -446,7 +482,8 @@
   function dynLR() {
     return `<div class="sm">${esc(audioInfo())}</div>
       <div class="sm">StereoPanner ${R.dev.panner || '-'} · footstep ${esc(R.lr.step)}</div>
-      <div class="big">L ${R.lr.L} · C ${R.lr.C} · R ${R.lr.R}</div>`;
+      <div class="sm">output channels: ${R.out ? `max ${R.out.max} · now ${R.out.ch} · ${R.out.mode} · ${R.out.interp}` : '-'}</div>
+      <div class="big">L ${R.lr.L} · R ${R.lr.R} · split ${R.lr.split || 0}</div>`;
   }
   function tmLine(name, x) {
     if (!x) return `<div class="sm">${name}: -</div>`;
@@ -493,7 +530,7 @@
     const fm = R.formats ? R.formats.map(f => `${f.name} ${f.ok ? '✓' : f.ok === false ? '✗' : '…'}`).join(' · ') : '-';
     return `<div class="sm">KEYS ${esc(k)}</div>
       <div class="sm">PTR ${esc(P.type)} d${P.down} m${P.move} u${P.up} · focus ${R.focus.length} · click ${R.clicks}</div>
-      <div class="sm">${esc(audioInfo())} · L${R.lr.L} R${R.lr.R} C${R.lr.C} · step ${esc(R.lr.step)}</div>
+      <div class="sm">${esc(audioInfo())} · ch ${R.out ? R.out.max + '/' + R.out.ch : '-'} · L${R.lr.L} R${R.lr.R} split${R.lr.split || 0} · step ${esc(R.lr.step)}</div>
       <div class="sm">TIME sound ${tm(T.audio)} · screen ${tm(T.visual)} ms</div>
       <div class="sm">FMT ${fm}</div>
       <div class="sm">SCRN ${R.screen.fps.toFixed(0)} fps · max ${fmt(R.screen.maxMs)} ms · ${esc(D.size || '')}</div>
