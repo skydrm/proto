@@ -1,6 +1,7 @@
 'use strict';
-// 블라인드 사무라이 안경 기기 확인 페이지(12-09). 쪽 8개: KEYS 손짓 → 키 / L/R 좌우 소리 / TIME 박자 맞추기(지연) / FMT 소리 형식 /
-// SCRN 화면 빈도·밝기 / DEV 진동·저장소 / NET 받는 속도 / SUM 모두 모아 보기. ↑↓ = 쪽 넘김(위 탭 버튼도 된다), ←·→·Enter = 쪽마다 하는 일.
+// 블라인드 사무라이 안경 기기 확인 페이지(12-09). 쪽 9개: KEYS 손짓 → 키 / L/R 좌우 소리 / TIME 박자 맞추기(지연) / FMT 소리 형식 /
+// SCRN 화면 빈도·밝기 / DEV 진동·저장소 / NET 받는 속도 / ASK 들은 것·느낀 것 고르기 / SUM 모두 모아 보기. ↑↓ = 쪽 넘김(위 탭 버튼도 된다), ←·→·Enter = 쪽마다 하는 일.
+// 손짓·결과는 모두 기록 서버(구글 Apps Script)로 보낸다(LOG_URL).
 // 키가 안 들어오고 초점만 움직이는 경우(공간 탐색)도 잡으려고 탭·타일을 초점 받는 버튼으로 두고 focus·click 도 센다.
 (() => {
   const $ = id => document.getElementById(id);
@@ -12,6 +13,33 @@
   const msOf = s => (s == null) ? '-' : Math.round(s * 1000) + ' ms';
   const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
 
+  // ── 기록 보내기(12-09, 사용자 확정: 구글 Apps Script 웹 앱 → 구글 시트). 안경에는 개발 도구가 없어 손짓·결과를 모두 보내 AI 가 읽는다 ──
+  // 페이지가 https 라 받는 곳도 https 여야 한다. no-cors 라 응답은 못 본다(보낸 수·실패만 화면 아래 첫 줄에 보인다). 비어 있으면 보내지 않고 화면에 알린다.
+  const LOG_URL = 'https://script.google.com/macros/s/AKfycbzXZqxb1LyOMpFfAHBApkULIRrubZ1BOTc2sgLGl_RfjiLPDQJJUy0Plbqri761BDue/exec';
+  const SID = 's' + Date.now().toString(36).slice(-6) + Math.random().toString(36).slice(2, 5); // 세션 이름(시트에서 숫자로 바뀌지 않게 글자로 시작)
+  const L = { q: [], seq: 0, sent: 0, batches: 0, fails: 0, lastErr: '', busy: false };
+  function rec(kind, data) {
+    if (!LOG_URL) return;
+    L.q.push({ sid: SID, seq: ++L.seq, t: Math.round(performance.now() - T0), kind, data });
+  }
+  async function flush(final) {
+    if (!LOG_URL || L.busy || !L.q.length) return;
+    const batch = L.q.splice(0, 40);
+    L.busy = true;
+    try {
+      await fetch(LOG_URL, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(batch), keepalive: !!final });
+      L.sent += batch.length; L.batches++;
+    } catch (e) {
+      L.q.unshift(...batch); L.fails++; L.lastErr = e.name || String(e); // 다음 차례에 다시 보낸다. 실패 수와 까닭은 화면에 남는다
+    }
+    L.busy = false;
+    drawStrip();
+  }
+  function logStatus() {
+    if (!LOG_URL) return 'log OFF (no URL)';
+    return `log ${SID} · sent ${L.sent} · queue ${L.q.length}` + (L.fails ? ` · fail ${L.fails} ${L.lastErr}` : '');
+  }
+
   const R = {
     keys: {}, ptr: { down: 0, move: 0, up: 0, cancel: 0, type: '-', last: '-' }, focus: [], clicks: 0,
     audioErr: '', lr: { L: 0, R: 0, C: 0, step: 'not loaded' },
@@ -21,11 +49,13 @@
   function note(s, warn) {
     log.push({ t: sec(), s: String(s), warn: !!warn });
     if (log.length > 300) log.shift();
+    rec('note', warn ? { s: String(s), warn: true } : String(s));
     drawStrip();
-    if (page === 0 || page === 7) render();
+    if (page === 0 || page === 8) render();
   }
   function drawStrip() {
-    stripEl.innerHTML = log.slice(-3).map(l => `<div class="${l.warn ? 'warn' : ''}">${l.t} ${esc(l.s)}</div>`).join('');
+    const st = `<div class="${!LOG_URL || L.fails ? 'warn' : 'tiny'}">${esc(logStatus())}</div>`;
+    stripEl.innerHTML = st + log.slice(-3).map(l => `<div class="${l.warn ? 'warn' : ''}">${l.t} ${esc(l.s)}</div>`).join('');
   }
   window.addEventListener('error', e => note('ERR ' + e.message + (e.lineno ? ' @' + e.lineno : ''), true));
   window.addEventListener('unhandledrejection', e => note('ERR ' + (e.reason && e.reason.name ? e.reason.name + ' ' + e.reason.message : e.reason), true));
@@ -40,10 +70,12 @@
       act: { ArrowLeft: () => startRun('audio'), ArrowRight: () => startRun('visual') } },
     { id: 'FMT', help: 'Enter: decode + play 7 formats in order (cut sound). ←: play again.', dyn: dynFmt, act: { Enter: runFormats, ArrowLeft: playFormats } },
     { id: 'SCRN', help: 'Enter: next picture (grey steps / paper / inverted / moving bar).', dyn: dynScreen,
-      act: { Enter: () => { R.screen.mode = (R.screen.mode + 1) % 4; } } },
+      act: { Enter: () => { R.screen.mode = (R.screen.mode + 1) % 4; rec('act', { test: 'screen', mode: R.screen.mode, fps: Math.round(R.screen.fps * 10) / 10, maxMs: Math.round(R.screen.maxMs) }); } } },
     { id: 'DEV', help: 'Enter: vibrate 200-100-200 ms. Felt it?', dyn: dynDev, act: { Enter: tryVibrate } },
     { id: 'NET', help: 'Enter: 2 × 512 KB one after another. ←: 2 at once.', dyn: dynNet, act: { Enter: () => speed(false), ArrowLeft: () => speed(true) } },
-    { id: 'SUM', help: 'All results. Record the display or read it out.', dyn: dynSum, act: {} },
+    { id: 'ASK', help: 'After the tests: ← → choose · Enter = answer, next question.<br>시험한 뒤 들은 것·느낀 것을 고르세요.', dyn: dynAsk,
+      act: { ArrowLeft: () => askMove(-1), ArrowRight: () => askMove(1), Enter: askPick } },
+    { id: 'SUM', help: 'All results (also sent to the log).', dyn: dynSum, act: {} },
   ];
   const TILES = '<div class="tiles"><button class="tile" id="tileA">A</button><button class="tile" id="tileB">B</button><button class="tile" id="tileC">C</button></div>';
   tabsEl.innerHTML = PAGES.map((p, i) => `<button class="tab" id="tab${i}" data-i="${i}">${p.id}</button>`).join('');
@@ -55,6 +87,8 @@
     for (const b of tabsEl.children) b.classList.toggle('on', Number(b.dataset.i) === page);
     const p = PAGES[page];
     pageEl.innerHTML = `<div class="title">${page + 1}/${PAGES.length} ${p.id}</div><div class="help">${p.help}</div><div id="dyn"></div>` + (p.tiles ? TILES : '');
+    rec('page', p.id);
+    if (p.id === 'SUM') snap('sum page');
     render();
   }
   function render() { const d = $('dyn'); if (d) d.innerHTML = PAGES[page].dyn(); }
@@ -68,6 +102,7 @@
     const k = kname(e), st = kst(k);
     st.d++; st.last = performance.now();
     if (e.repeat) st.rep++; else downAt[k] = e.timeStamp;
+    rec('key', { ev: 'down', key: e.key, code: e.code, repeat: e.repeat, ts: Math.round(e.timeStamp - T0), page: PAGES[page].id, run: run ? run.kind : null });
     note('↓ ' + k + (e.repeat ? ' repeat' : ''));
     unlock();
     if (run) { if (!e.repeat) tap(e.timeStamp, k); if (ACT_KEYS.includes(e.key)) e.preventDefault(); return; }
@@ -83,6 +118,7 @@
   window.addEventListener('keyup', e => {
     const k = kname(e), st = kst(k);
     st.u++;
+    rec('key', { ev: 'up', key: e.key, code: e.code, ts: Math.round(e.timeStamp - T0), hold: downAt[k] != null ? Math.round(e.timeStamp - downAt[k]) : null });
     if (downAt[k] != null) {
       const h = e.timeStamp - downAt[k]; downAt[k] = null;
       st.n++; st.sum += h; st.max = Math.max(st.max, h);
@@ -93,7 +129,7 @@
     document.addEventListener(ty, e => {
       const P = R.ptr, s = ty.slice(7);
       P[s]++; P.type = e.pointerType || '-'; P.last = Math.round(e.clientX) + ',' + Math.round(e.clientY);
-      if (s !== 'move') note('ptr ' + s + ' ' + P.type + ' ' + P.last);
+      if (s !== 'move') { rec('ptr', { ev: s, type: P.type, x: Math.round(e.clientX), y: Math.round(e.clientY), ts: Math.round(e.timeStamp - T0), moves: P.move }); note('ptr ' + s + ' ' + P.type + ' ' + P.last); }
       if (s === 'down') { unlock(); if (run) tap(e.timeStamp, 'ptr'); }
     });
   }
@@ -150,6 +186,7 @@
   function playLR(pan, tag) {
     if (!ac) return; // AudioContext 가 없으면 unlock() 이 이미 화면에 알렸다
     R.lr[tag]++;
+    rec('act', { test: 'lr', side: tag, step: R.lr.step });
     const t = ac.currentTime + 0.05;
     for (let i = 0; i < 3; i++) tick(t + i * 0.12, pan, 1.4, 2500);
     if (stepBuf) playBuf(stepBuf, t + 0.6, pan, 1.6); // 게임의 보병 발소리(불러오기 결과는 화면에 있다)
@@ -179,6 +216,7 @@
       run = { kind, beats, N_IN, taps: [], stray: 0, dup: 0, method: 'rAF' };
     }
     run.end = beats[beats.length - 1] + 600;
+    rec('act', { test: 'timing', kind, method: run.method, beats: beats.map(b => Math.round(b - T0)) });
     note('run ' + kind);
     render();
   }
@@ -196,6 +234,7 @@
     const sd = n > 1 ? Math.sqrt(d.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : NaN;
     R.timing[run.kind] = { n, of: run.beats.length - run.N_IN, mean, sd, min: n ? Math.min(...d) : NaN, max: n ? Math.max(...d) : NaN,
       stray: run.stray, dup: run.dup, method: run.method, src: [...new Set(run.taps.map(t => t.src))].join(',') };
+    rec('result', Object.assign({ test: 'timing', kind: run.kind, taps: run.taps.map(t => [t.i - run.N_IN + 1, Math.round(t.d), t.src]) }, R.timing[run.kind]));
     note(`${run.kind}: ${n} taps, mean ${fmt(mean)} ms, sd ${fmt(sd)}`);
     run = null;
     render();
@@ -232,8 +271,10 @@
       render();
     }
     fmtBusy = false;
+    rec('result', { test: 'formats', list: fmtList() });
     playFormats();
   }
+  const fmtList = () => R.formats && R.formats.map(f => ({ name: f.name, can: f.can, ok: f.ok, err: f.err, kb: Math.round(f.kb * 10) / 10, ms: Math.round(f.ms), sec: f.buf ? Math.round(f.buf.duration * 1000) / 1000 : null }));
   function playFormats() {
     if (!R.formats || !ac) return;
     const list = R.formats.filter(f => f.ok);
@@ -277,11 +318,13 @@
     } else D.quota = 'no';
     const c = navigator.connection;
     D.net = c ? `${c.effectiveType || '-'} ${c.downlink != null ? c.downlink : '-'} Mbps` : 'no';
+    rec('result', Object.assign({ test: 'device' }, D));
     render();
   }
   function tryVibrate() {
-    if (!('vibrate' in navigator)) { R.dev.vibRet = 'no API'; return; }
+    if (!('vibrate' in navigator)) { R.dev.vibRet = 'no API'; rec('result', { test: 'vibrate', ret: 'no API' }); return; }
     R.dev.vibRet = String(navigator.vibrate([200, 100, 200]));
+    rec('result', { test: 'vibrate', ret: R.dev.vibRet });
     note('vibrate → ' + R.dev.vibRet);
   }
 
@@ -306,6 +349,7 @@
       R.speed[key] = `${Math.round(kb / (tot / 1000))} KB/s (${res.map(r => (r.ms / 1000).toFixed(1) + ' s').join(', ')})`;
     } catch (e) { R.speed[key] = '✗ ' + (e.name || e); } // 실패도 잰 결과로 화면에 둔다
     netBusy = false;
+    rec('result', { test: 'speed', mode: key, value: R.speed[key] });
     note('net ' + key + ' ' + R.speed[key]);
     render();
   }
@@ -354,7 +398,43 @@
     }
   }
 
+  // ── 사람이 판단하는 결과: 시험한 뒤 손짓으로 고른다(기록에 남는다) ──
+  const QS = [
+    { id: 'lr_left', q: 'L/R page, ← : the sound came from…', opts: ['left only', 'both, louder left', 'both equal', 'right', 'nothing'] },
+    { id: 'lr_right', q: 'L/R page, → : the sound came from…', opts: ['right only', 'both, louder right', 'both equal', 'left', 'nothing'] },
+    { id: 'lr_step', q: 'L/R page: the footstep after the ticks was…', opts: ['clear', 'faint', 'not heard'] },
+    { id: 'time_follow', q: 'TIME page: could you cut on the beats?', opts: ['easy', 'hard', 'did not try'] },
+    { id: 'fmt_count', q: 'FMT page: how many cut sounds did you hear?', opts: ['0', '1', '2', '3', '4', '5', '6', '7'] },
+    { id: 'grey', q: 'SCRN grey steps: the darkest step you can see', opts: ['10%', '20%', '30%', '40%', '50% or brighter', 'none'] },
+    { id: 'paper', q: 'SCRN paper picture vs inverted: easier to see…', opts: ['paper', 'inverted', 'same', 'neither'] },
+    { id: 'bar', q: 'SCRN moving bar', opts: ['smooth', 'a bit jerky', 'very jerky'] },
+    { id: 'korean', q: 'SCRN Korean line (한글)', opts: ['readable', 'boxes / broken', 'not shown'] },
+    { id: 'vibrate', q: 'DEV page: vibration felt?', opts: ['yes, glasses', 'yes, band', 'no'] },
+  ];
+  const A = { qi: 0, sel: 0, answers: {} };
+  function askMove(d) { const n = QS[A.qi].opts.length; A.sel = (A.sel + d + n) % n; }
+  function askPick() {
+    const q = QS[A.qi], a = q.opts[A.sel];
+    A.answers[q.id] = a;
+    rec('answer', { id: q.id, q: q.q, a });
+    note('answer ' + q.id + ' = ' + a);
+    A.qi = (A.qi + 1) % QS.length; A.sel = 0;
+    if (A.qi === 0) snap('all answered');
+  }
+  function snap(reason) {
+    rec('snap', { reason, page: PAGES[page].id, keys: R.keys, ptr: R.ptr, focus: R.focus.length, clicks: R.clicks, audio: audioInfo(), lr: R.lr,
+      timing: R.timing, formats: fmtList(), screen: { fps: Math.round(R.screen.fps * 10) / 10, maxMs: Math.round(R.screen.maxMs), filter: R.screen.filter },
+      dev: R.dev, speed: R.speed, answers: A.answers });
+  }
+
   // ── 쪽 내용 ──
+  function dynAsk() {
+    const q = QS[A.qi];
+    const opts = q.opts.map((o, i) => `<span class="opt${i === A.sel ? ' on' : ''}">${esc(o)}</span>`).join('');
+    const got = QS.filter(x => A.answers[x.id] != null);
+    return `<div class="sm">question ${A.qi + 1}/${QS.length} · answered ${got.length}</div><div class="q">${esc(q.q)}</div><div class="opts">${opts}</div>
+      <div class="tiny">${got.map(x => `${x.id}: ${esc(A.answers[x.id])}`).join(' · ')}</div>`;
+  }
   function dynKeys() {
     const ks = Object.entries(R.keys).sort((a, b) => b[1].last - a[1].last).slice(0, 7);
     const rows = ks.map(([k, s]) => `<tr><td>${esc(k)}</td><td>${s.d}</td><td>${s.u}</td><td>${s.rep}</td><td>${s.n ? Math.round(s.sum / s.n) : '-'}</td><td>${s.n ? Math.round(s.max) : '-'}</td></tr>`).join('');
@@ -419,11 +499,17 @@
       <div class="sm">SCRN ${R.screen.fps.toFixed(0)} fps · max ${fmt(R.screen.maxMs)} ms · ${esc(D.size || '')}</div>
       <div class="sm">DEV vib ${D.vibrate || '-'}/${esc(D.vibRet || '-')} · cache ${esc(D.caches || '-')} · idb ${esc(D.idb || '-')} · ls ${esc(D.ls || '-')} · sw ${D.sw || '-'}</div>
       <div class="sm">NET ${esc(R.speed.seq || '-')} · at once ${esc(R.speed.par || '-')}</div>
+      <div class="sm">ASK ${QS.filter(x => A.answers[x.id] != null).length}/${QS.length} answered</div>
+      <div class="sm">${esc(logStatus())}</div>
       <div class="tiny">${esc(D.ua || '')}</div>`;
   }
 
+  rec('start', { url: location.href, ua: navigator.userAgent, time: new Date().toISOString(), size: `${innerWidth}×${innerHeight} dpr ${devicePixelRatio}` });
   go(0);
   devTests();
   requestAnimationFrame(loop);
   setInterval(render, 500);
+  setInterval(() => flush(false), 2000);
+  setInterval(() => snap('timer'), 20000);
+  window.addEventListener('pagehide', () => { snap('pagehide'); flush(true); });
 })();
